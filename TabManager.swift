@@ -123,28 +123,45 @@ enum TextFileEncoding: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+extension UTType {
+    static let markdownText = UTType(filenameExtension: "md", conformingTo: .text) ?? .text
+}
+
+/// Shown the first time bold is used in a file or an untitled tab.
+struct MarkdownPrompt {
+    let tabID: UUID
+    let fileName: String
+    /// True when the file is already Markdown, so only Notes is offered.
+    let isMarkdownFile: Bool
+}
+
 @MainActor
 final class TabManager: ObservableObject {
     @Published var tabs: [Tab] = []
     @Published var selectedTabIndex: Int = 0
     @Published var pendingCloseTabIndex: Int?
-    @Published private(set) var hasChangedThisLaunch = false
+    @Published var markdownPrompt: MarkdownPrompt?
+    /// Shown as an alert, so failed opens and saves are never silent.
+    @Published var errorMessage: String?
+    @Published private(set) var recentFiles: [URL] = []
+    private let maximumRecentFiles = 10
+    private var tabsResolvingConflict: Set<UUID> = []
     private var autosaveWorkItems: [UUID: DispatchWorkItem] = [:]
     private let autosaveDelay: TimeInterval = 30
     private let sessionSaveDelay: TimeInterval = 1
     private var hasSessionStateChanged = false
     private let sessionStorageKey = "previousSession"
+    private let formattedFilesKey = "textEditor.formattedFiles"
+    private let maximumFormattedFiles = 500
     private var sessionSaveWorkItem: DispatchWorkItem?
-    private var previousSession: SessionSnapshot?
     private var terminationObserver: NSObjectProtocol?
 
-    var canRestorePreviousSession: Bool {
-        previousSession?.tabs.isEmpty == false && !hasChangedThisLaunch
-    }
-
     init() {
-        previousSession = loadPreviousSession()
         tabs = [Tab(content: "", fileURL: nil, isEdited: false)]
+        recentFiles = Array(
+            NSDocumentController.shared.recentDocumentURLs.prefix(maximumRecentFiles)
+        )
+        restorePreviousSession()
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,
@@ -162,36 +179,26 @@ final class TabManager: ObservableObject {
         }
     }
 
+    private func reportError(_ message: String) {
+        errorMessage = errorMessage.map { "\($0)\n\n\(message)" } ?? message
+    }
+
     func newTab() {
-        hasChangedThisLaunch = true
         markSessionStateChanged()
         let newTab = Tab(content: "", fileURL: nil, isEdited: false)
         tabs.append(newTab)
         selectedTabIndex = tabs.count - 1
     }
 
-    func restorePreviousSession() {
-        guard canRestorePreviousSession, let previousSession else { return }
-
-        for tab in tabs {
-            cancelAutosave(for: tab.id)
-            stopSecurityScopedAccess(for: tab)
-        }
+    private func restorePreviousSession() {
+        guard let previousSession = loadPreviousSession(),
+              !previousSession.tabs.isEmpty else { return }
 
         tabs = previousSession.tabs.map(restoreTab)
-        selectedTabIndex = min(
-            max(previousSession.selectedTabIndex, 0),
-            tabs.count - 1
-        )
-        hasChangedThisLaunch = true
-        markSessionStateChanged()
+        selectedTabIndex = min(max(previousSession.selectedTabIndex, 0), tabs.count - 1)
 
-        for tab in tabs where tab.isEdited && tab.fileURL != nil {
-            if tab.fileModificationDate != nil {
-                scheduleAutosave(for: tab)
-            } else {
-                print("Autosave disabled for \(tab.displayName): no saved modification date")
-            }
+        for tab in tabs where tab.isEdited && tab.fileModificationDate != nil {
+            scheduleAutosave(for: tab)
         }
     }
 
@@ -228,6 +235,57 @@ final class TabManager: ObservableObject {
         }
     }
 
+    func closeTab(id: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        closeTab(at: index)
+    }
+
+    /// Called after bold was added to the current tab. Offers Markdown and
+    /// Notes only the first time for the same file or untitled tab.
+    func formattingApplied() {
+        guard tabs.indices.contains(selectedTabIndex),
+              !tabs[selectedTabIndex].usesFormatting else { return }
+        tabs[selectedTabIndex].usesFormatting = true
+        markSessionStateChanged()
+
+        let tab = tabs[selectedTabIndex]
+        if let fileURL = tab.fileURL {
+            rememberFormatting(for: fileURL)
+        }
+        markdownPrompt = MarkdownPrompt(
+            tabID: tab.id,
+            fileName: tab.displayName,
+            isMarkdownFile: tab.isMarkdownFile
+        )
+    }
+
+    private func hasRememberedFormatting(for url: URL) -> Bool {
+        let paths = UserDefaults.standard.stringArray(forKey: formattedFilesKey) ?? []
+        return paths.contains(url.standardizedFileURL.path)
+    }
+
+    private func rememberFormatting(for url: URL) {
+        let path = url.standardizedFileURL.path
+        var paths = UserDefaults.standard.stringArray(forKey: formattedFilesKey) ?? []
+        guard !paths.contains(path) else { return }
+        paths.append(path)
+        UserDefaults.standard.set(
+            Array(paths.suffix(maximumFormattedFiles)),
+            forKey: formattedFilesKey
+        )
+    }
+
+    /// Saves the tab as a Markdown file and returns its URL. Files that are
+    /// already Markdown are saved in place; others go through the save panel.
+    func saveTabAsMarkdown(id: UUID, untitledDirectory: URL? = nil) async -> URL? {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return nil }
+        let didSave = tabs[index].isMarkdownFile
+            ? await saveTab(at: index)
+            : await saveTabAs(at: index, asMarkdown: true, untitledDirectory: untitledDirectory)
+        guard didSave else { return nil }
+        return tabs.first(where: { $0.id == id })?.fileURL
+    }
+
     func closeCurrentTab() {
         closeTab(at: selectedTabIndex)
     }
@@ -238,6 +296,17 @@ final class TabManager: ObservableObject {
             markSessionStateChanged()
         }
         selectedTabIndex = index
+    }
+
+    /// Selects the next (+1) or previous (-1) tab, wrapping around.
+    func selectAdjacentTab(offset: Int) {
+        guard tabs.count > 1 else { return }
+        selectTab(at: (selectedTabIndex + offset + tabs.count) % tabs.count)
+    }
+
+    /// True when there is nothing to close but one empty untitled tab.
+    var hasOnlyEmptyTab: Bool {
+        tabs.count == 1 && tabs[0].fileURL == nil && tabs[0].content.isEmpty
     }
 
     func getCurrentTab() -> Tab? {
@@ -253,14 +322,8 @@ final class TabManager: ObservableObject {
             tabs[selectedTabIndex].hasBOM = false
         }
         tabs[selectedTabIndex].isEdited = true
-        hasChangedThisLaunch = true
         markSessionStateChanged()
         return await saveTab(at: selectedTabIndex)
-    }
-
-    func reopenCurrentTab(with encoding: TextFileEncoding) {
-        guard tabs.indices.contains(selectedTabIndex) else { return }
-        reopenTab(id: tabs[selectedTabIndex].id, with: encoding)
     }
 
     func reopenTab(id tabID: UUID, with encoding: TextFileEncoding) {
@@ -290,13 +353,13 @@ final class TabManager: ObservableObject {
             tabs[index].encoding = encoding
             tabs[index].hasBOM = encoding.hasBOM(in: data)
             tabs[index].isEdited = false
+            tabs[index].isAutosavePaused = false
             tabs[index].fileModificationDate =
                 initialModificationDate == finalModificationDate ? initialModificationDate : nil
             cancelAutosave(for: tabID)
-            hasChangedThisLaunch = true
             markSessionStateChanged()
         } catch {
-            print("Error reopening file with \(encoding.displayName): \(error)")
+            reportError("Unable to reopen \(tabs[index].displayName) as \(encoding.displayName): \(error.localizedDescription)")
         }
     }
 
@@ -307,21 +370,80 @@ final class TabManager: ObservableObject {
     func saveTab(at index: Int) async -> Bool {
         guard tabs.indices.contains(index) else { return false }
         let tab = tabs[index]
-
-        if let fileURL = tab.fileURL {
-            do {
-                try write(tab, to: fileURL)
-                tabs[index].isEdited = false
-                updateModificationDate(for: index, at: fileURL)
-                cancelAutosave(for: tab.id)
-                markSessionStateChanged()
-                return true
-            } catch {
-                print("Error saving file: \(error)")
-                return false
-            }
-        } else {
+        guard tab.fileURL != nil else {
             return await saveTabAs(at: index)
+        }
+        if hasChangedOnDisk(tab) {
+            guard await resolveConflict(for: tab.id) == .replace else { return false }
+        }
+        return writeTab(id: tab.id)
+    }
+
+    @discardableResult
+    private func writeTab(id: UUID) -> Bool {
+        guard let index = tabs.firstIndex(where: { $0.id == id }),
+              let fileURL = tabs[index].fileURL else { return false }
+        do {
+            try write(tabs[index], to: fileURL)
+            tabs[index].isEdited = false
+            tabs[index].isAutosavePaused = false
+            updateModificationDate(for: index, at: fileURL)
+            cancelAutosave(for: id)
+            markSessionStateChanged()
+            return true
+        } catch {
+            reportError("Unable to save \(tabs[index].displayName): \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func hasChangedOnDisk(_ tab: Tab) -> Bool {
+        guard let fileURL = tab.fileURL,
+              let knownDate = tab.fileModificationDate,
+              let currentDate = try? modificationDate(for: fileURL) else { return false }
+        return currentDate != knownDate
+    }
+
+    private enum ConflictChoice {
+        case replace
+        case reload
+        case cancel
+    }
+
+    /// Asks what to do when a file was changed by another app. Reloading is
+    /// done here; the caller writes the file when the answer is `.replace`.
+    private func resolveConflict(for tabID: UUID) async -> ConflictChoice {
+        guard tabsResolvingConflict.insert(tabID).inserted else { return .cancel }
+        defer { tabsResolvingConflict.remove(tabID) }
+        guard let tab = tabs.first(where: { $0.id == tabID }) else { return .cancel }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "\(tab.displayName) was changed by another app"
+        alert.informativeText = "Replace the file with your version, or reload it and lose the unsaved changes in this tab?"
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Replace")
+        alert.addButton(withTitle: "Reload")
+
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain }) {
+            response = await alert.beginSheetModal(for: window)
+        } else {
+            response = alert.runModal()
+        }
+
+        switch response {
+        case .alertSecondButtonReturn:
+            return .replace
+        case .alertThirdButtonReturn:
+            reopenTab(id: tabID, with: tab.encoding)
+            return .reload
+        default:
+            // Do not ask again on every autosave; saving manually still asks.
+            if let index = tabs.firstIndex(where: { $0.id == tabID }) {
+                tabs[index].isAutosavePaused = true
+            }
+            return .cancel
         }
     }
 
@@ -329,23 +451,34 @@ final class TabManager: ObservableObject {
         await saveTabAs(at: selectedTabIndex)
     }
 
-    private func saveTabAs(at index: Int) async -> Bool {
+    private func saveTabAs(
+        at index: Int,
+        asMarkdown: Bool = false,
+        untitledDirectory: URL? = nil
+    ) async -> Bool {
         guard tabs.indices.contains(index) else { return false }
         let tabID = tabs[index].id
         let tab = tabs[index]
 
         let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [UTType.text, UTType.sourceCode]
-        savePanel.title = "Save File"
+        savePanel.allowedContentTypes = asMarkdown
+            ? [.markdownText]
+            : [.text, .sourceCode, .markdownText]
+        savePanel.title = asMarkdown ? "Save as Markdown" : "Save File"
+        if tab.fileURL == nil, let untitledDirectory {
+            savePanel.directoryURL = untitledDirectory
+        }
         savePanel.nameFieldLabel = "File name:"
         let recognizedExtensions: Set<String> = [
             "html", "htm", "xhtml", "css", "php", "js", "ts", "py",
             "swift", "json", "md", "markdown", "xml"
         ]
         let currentExtension = tab.fileURL?.pathExtension.lowercased()
-        let saveExtension = currentExtension.flatMap {
+        // Untitled tabs that use bold default to Markdown.
+        let defaultExtension = tab.fileURL == nil && tab.usesFormatting ? "md" : "txt"
+        let saveExtension = asMarkdown ? "md" : currentExtension.flatMap {
             recognizedExtensions.contains($0) ? $0 : nil
-        } ?? "txt"
+        } ?? defaultExtension
         let baseName = tab.fileURL?.deletingPathExtension().lastPathComponent ?? "Untitled"
         savePanel.nameFieldStringValue = "\(baseName).\(saveExtension)"
 
@@ -361,7 +494,12 @@ final class TabManager: ObservableObject {
             stopSecurityScopedAccess(for: currentTab)
             tabs[current].fileURL = url
             tabs[current].isEdited = false
+            tabs[current].isAutosavePaused = false
+            noteRecentFile(url)
             tabs[current].hasSecurityScopedAccess = hasSecurityScopedAccess
+            if currentTab.usesFormatting {
+                rememberFormatting(for: url)
+            }
             updateModificationDate(for: current, at: url)
             cancelAutosave(for: tabID)
             markSessionStateChanged()
@@ -370,22 +508,32 @@ final class TabManager: ObservableObject {
             if hasSecurityScopedAccess {
                 url.stopAccessingSecurityScopedResource()
             }
-            print("Error saving file: \(error)")
+            reportError("Unable to save \(url.lastPathComponent): \(error.localizedDescription)")
             return false
         }
     }
 
     func openFile() async {
         let openPanel = NSOpenPanel()
-        openPanel.allowedContentTypes = [UTType.text, UTType.sourceCode]
+        openPanel.allowedContentTypes = [.text, .sourceCode, .markdownText]
         openPanel.title = "Open File"
-        openPanel.allowsMultipleSelection = false
+        openPanel.allowsMultipleSelection = true
 
-        let response = await openPanel.begin()
-
-        if response == .OK, let url = openPanel.url {
+        guard await openPanel.begin() == .OK else { return }
+        for url in openPanel.urls {
             await openFile(at: url)
         }
+    }
+
+    private func noteRecentFile(_ url: URL) {
+        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+        let otherFiles = recentFiles.filter { $0.standardizedFileURL != url.standardizedFileURL }
+        recentFiles = Array(([url] + otherFiles).prefix(maximumRecentFiles))
+    }
+
+    func clearRecentFiles() {
+        NSDocumentController.shared.clearRecentDocuments(nil)
+        recentFiles = []
     }
 
     func openFile(at url: URL) async {
@@ -399,6 +547,7 @@ final class TabManager: ObservableObject {
             $0.fileURL?.standardizedFileURL.resolvingSymlinksInPath() == standardizedURL
         }) {
             selectTab(at: existingIndex)
+            noteRecentFile(url)
             return
         }
 
@@ -429,10 +578,11 @@ final class TabManager: ObservableObject {
                 hasSecurityScopedAccess: hasSecurityScopedAccess,
                 encoding: encoding,
                 fileModificationDate: fileModificationDate,
-                hasBOM: encoding.hasBOM(in: data)
+                hasBOM: encoding.hasBOM(in: data),
+                usesFormatting: hasRememberedFormatting(for: url)
             )
-            hasChangedThisLaunch = true
             markSessionStateChanged()
+            noteRecentFile(url)
             let emptyUntitledIndex = tabs.indices.first(where: {
                 tabs[$0].fileURL == nil &&
                 !tabs[$0].isEdited &&
@@ -456,23 +606,24 @@ final class TabManager: ObservableObject {
             if hasSecurityScopedAccess {
                 url.stopAccessingSecurityScopedResource()
             }
-            print("Error opening file: \(error)")
+            reportError("Unable to open \(url.lastPathComponent): \(error.localizedDescription)")
         }
     }
 
-    func updateCurrentTabContent(_ newContent: String) {
-        guard selectedTabIndex < tabs.count else { return }
-        guard tabs[selectedTabIndex].content != newContent else { return }
-        tabs[selectedTabIndex].content = newContent
-        tabs[selectedTabIndex].isEdited = true
-        hasChangedThisLaunch = true
+    /// Takes the tab's ID, because the selection may already have changed when
+    /// the editor delivers its last edit.
+    func updateContent(ofTab tabID: UUID, to newContent: String) {
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }),
+              tabs[index].content != newContent else { return }
+        tabs[index].content = newContent
+        tabs[index].isEdited = true
         markSessionStateChanged()
-        scheduleAutosave(for: tabs[selectedTabIndex])
+        scheduleAutosave(for: tabs[index])
     }
 
     private func scheduleAutosave(for tab: Tab) {
         cancelAutosave(for: tab.id)
-        guard tab.fileURL != nil else { return }
+        guard tab.fileURL != nil, !tab.isAutosavePaused else { return }
 
         let workItem = DispatchWorkItem { [weak self] in
             self?.autosave(tabID: tab.id)
@@ -522,9 +673,18 @@ final class TabManager: ObservableObject {
             }
             cancelAutosave(for: tabID)
             markSessionStateChanged()
-        } catch {
-            print("Error autosaving file: \(error)")
+        } catch AutosaveError.fileChangedOutsideApp {
             cancelAutosave(for: tabID)
+            Task {
+                if await resolveConflict(for: tabID) == .replace {
+                    writeTab(id: tabID)
+                }
+            }
+        } catch {
+            cancelAutosave(for: tabID)
+            // Report once; autosave resumes after the next successful save.
+            tabs[index].isAutosavePaused = true
+            reportError("Unable to autosave \(tabs[index].displayName): \(error.localizedDescription)")
         }
     }
 
@@ -539,6 +699,10 @@ final class TabManager: ObservableObject {
     }
 
     private func modificationDate(for url: URL) throws -> Date {
+        // URL caches resource values, so a date read right after a write in the
+        // same run loop pass would otherwise be the old one.
+        var url = url
+        url.removeAllCachedResourceValues()
         let values = try url.resourceValues(forKeys: [.contentModificationDateKey])
         guard let date = values.contentModificationDate else {
             throw AutosaveError.modificationDateUnavailable
@@ -595,6 +759,8 @@ final class TabManager: ObservableObject {
                         fileURL: tab.fileURL?.absoluteString,
                         fileBookmark: bookmarkData(for: tab.fileURL),
                         fileModificationDate: tab.fileModificationDate,
+                        hasBOM: tab.hasBOM,
+                        usesFormatting: tab.usesFormatting,
                         isEdited: tab.isEdited,
                         encoding: tab.encoding
                     )
@@ -668,7 +834,11 @@ final class TabManager: ObservableObject {
             }
         }
 
-        let hasBOM: Bool
+        var content = savedTab.content
+        var isEdited = savedTab.isEdited
+        var modificationDate = savedTab.fileModificationDate
+        var isAutosavePaused = false
+        var hasBOM: Bool
         if let savedHasBOM = savedTab.hasBOM {
             hasBOM = savedHasBOM
         } else if let fileURL, let data = try? Data(contentsOf: fileURL) {
@@ -677,14 +847,31 @@ final class TabManager: ObservableObject {
             hasBOM = false
         }
 
+        // Tabs without unsaved edits show the file as it is now, not as it was
+        // when the app quit.
+        if !savedTab.isEdited, let fileURL {
+            if let data = try? Data(contentsOf: fileURL), let text = encoding.decode(data) {
+                content = text
+                hasBOM = encoding.hasBOM(in: data)
+                modificationDate = try? self.modificationDate(for: fileURL)
+            } else if !content.isEmpty {
+                // The file is missing or unreadable: this may be the only copy.
+                isEdited = true
+                isAutosavePaused = true
+            }
+        }
+
         return Tab(
-            content: savedTab.content,
+            content: content,
             fileURL: fileURL,
-            isEdited: savedTab.isEdited,
+            isEdited: isEdited,
             hasSecurityScopedAccess: hasSecurityScopedAccess,
             encoding: encoding,
-            fileModificationDate: savedTab.fileModificationDate,
-            hasBOM: hasBOM
+            fileModificationDate: modificationDate,
+            hasBOM: hasBOM,
+            isAutosavePaused: isAutosavePaused,
+            usesFormatting: savedTab.usesFormatting == true
+                || fileURL.map(hasRememberedFormatting(for:)) == true
         )
     }
 
@@ -727,6 +914,7 @@ final class TabManager: ObservableObject {
         var fileBookmark: Data? = nil
         var fileModificationDate: Date? = nil
         var hasBOM: Bool? = nil
+        var usesFormatting: Bool? = nil
         let isEdited: Bool
         let encoding: TextFileEncoding?
     }
@@ -734,13 +922,31 @@ final class TabManager: ObservableObject {
 
 struct Tab: Identifiable {
     let id = UUID()
-    var content: String
+    var content: String {
+        didSet { revision &+= 1 }
+    }
+    /// Changes whenever the content does; cheaper to compare than the text.
+    private(set) var revision = 0
     var fileURL: URL?
     var isEdited: Bool
     var hasSecurityScopedAccess = false
     var encoding: TextFileEncoding = .utf8
     var fileModificationDate: Date? = nil
     var hasBOM: Bool = false
+    /// Set after a failed autosave or a cancelled conflict, until the next save.
+    var isAutosavePaused = false
+    /// Bold has been used here, so the Markdown prompt was already shown.
+    var usesFormatting = false
+
+    var isMarkdownFile: Bool {
+        ["md", "markdown"].contains(fileURL?.pathExtension.lowercased() ?? "")
+    }
+
+    /// Bold is limited to text files; ** would break source code.
+    var supportsBold: Bool {
+        guard let fileURL else { return true }
+        return fileURL.pathExtension.isEmpty || NoteFileType.isSupported(fileURL)
+    }
 
     var displayName: String {
         if let url = fileURL {

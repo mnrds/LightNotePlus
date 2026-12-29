@@ -22,8 +22,7 @@ struct ContentView: View {
     @EnvironmentObject var tabManager: TabManager
     @EnvironmentObject private var notesWorkspace: NotesWorkspaceModel
     @State private var isTargeted = false
-    @AppStorage("showsNotesView") private var showsNotesView =
-        UserDefaults.standard.string(forKey: "defaultOpeningView") == AppOpeningView.notes.rawValue
+    @AppStorage("showsNotesView") private var showsNotesView = AppOpeningView.startsInNotes
 
     var body: some View {
         VStack(spacing: 0) {
@@ -97,11 +96,14 @@ struct ContentView: View {
                 }
             )
         ) {
-            if let index = tabManager.pendingCloseTabIndex {
+            if let index = tabManager.pendingCloseTabIndex,
+               tabManager.tabs.indices.contains(index) {
+                let tabID = tabManager.tabs[index].id
                 Button("Save") {
                     Task {
+                        // Tabs may move while a save panel is open.
                         if await tabManager.saveTab(at: index) {
-                            tabManager.closeTab(at: index)
+                            tabManager.closeTab(id: tabID)
                         }
                     }
                 }
@@ -116,6 +118,73 @@ struct ContentView: View {
                 Text("Do you want to save changes to \(tabManager.tabs[index].displayName) before closing?")
             }
         }
+        .alert(
+            "Text Editor",
+            isPresented: Binding(
+                get: { tabManager.errorMessage != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        tabManager.errorMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(tabManager.errorMessage ?? "")
+        }
+        // Files opened from Finder go to the existing window.
+        .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+        .onOpenURL(perform: openInTextEditor)
+        .alert(
+            tabManager.markdownPrompt?.isMarkdownFile == true
+                ? "Continue in Notes?"
+                : "Save as Markdown?",
+            isPresented: Binding(
+                get: { tabManager.markdownPrompt != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        tabManager.markdownPrompt = nil
+                    }
+                }
+            ),
+            presenting: tabManager.markdownPrompt
+        ) { prompt in
+            if prompt.isMarkdownFile {
+                Button("Save and Open in Notes") { openInNotes(prompt) }
+                Button("Stay in Text Editor", role: .cancel) {}
+            } else {
+                Button("Save as .md") {
+                    Task { _ = await tabManager.saveTabAsMarkdown(id: prompt.tabID) }
+                }
+                Button("Save as .md and Open in Notes") { openInNotes(prompt) }
+                Button("Not Now", role: .cancel) {}
+            }
+        } message: { prompt in
+            if prompt.isMarkdownFile {
+                Text("Notes has a preview and more formatting tools for \(prompt.fileName).")
+            } else {
+                Text("Bold text is stored as Markdown (**text**). Save \(prompt.fileName) as an .md file, and continue in Notes if you want a preview and more formatting tools.")
+            }
+        }
+    }
+
+    /// Moves the tab's file to Notes. The text editor tab closes, so the same
+    /// file is not edited in two places.
+    private func openInNotes(_ prompt: MarkdownPrompt) {
+        Task {
+            guard let url = await tabManager.saveTabAsMarkdown(
+                id: prompt.tabID,
+                untitledDirectory: notesWorkspace.rootURL
+            ), notesWorkspace.openFile(at: url) else { return }
+            tabManager.closeTab(id: prompt.tabID)
+            showsNotesView = true
+        }
+    }
+
+    private func openInTextEditor(_ url: URL) {
+        showsNotesView = false
+        Task { await tabManager.openFile(at: url) }
     }
 
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -141,7 +210,7 @@ struct ContentView: View {
                 }
 
                 Task { @MainActor in
-                    await tabManager.openFile(at: url)
+                    openInTextEditor(url)
                 }
             }
         }
@@ -197,14 +266,6 @@ struct ToolbarView: View {
                 .buttonStyle(.plain)
                 .help("Close Tab")
                 .accessibilityLabel("Close Tab")
-
-                Button(action: { tabManager.restorePreviousSession() }) {
-                    Label("Session Restore", systemImage: "clock.arrow.circlepath")
-                        .foregroundColor(themeManager.colors.text)
-                }
-                .buttonStyle(.plain)
-                .disabled(!tabManager.canRestorePreviousSession)
-                .help("Restore tabs from the previous session")
             }
 
             Spacer()
@@ -285,10 +346,12 @@ struct TabBarView: View {
             .onAppear {
                 scrollToSelectedTab(using: proxy)
             }
-            .onReceive(tabManager.$selectedTabIndex) { _ in
+            // Not onReceive: @Published sends before the value changes, and the
+            // animation would then redraw the editor with the old tab.
+            .onChange(of: tabManager.getCurrentTab()?.id) {
                 scrollToSelectedTab(using: proxy)
             }
-            .onReceive(tabManager.$tabs.map { $0.count }.removeDuplicates()) { _ in
+            .onChange(of: tabManager.tabs.count) {
                 scrollToSelectedTab(using: proxy)
             }
         }
@@ -348,298 +411,38 @@ struct TabItem: View {
     }
 }
 
-// Line number gutter attached to an NSTextView's scroll view. It scrolls with
-// the text, follows wrapped lines and widens automatically for 4+ digit numbers.
-private final class LineNumberRulerView: NSRulerView {
-    var numberFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    var numberColor = NSColor.secondaryLabelColor
-    var gutterColor = NSColor.clear
+// Counts words and characters in the background once typing pauses.
+@MainActor
+final class TextStatisticsModel: ObservableObject {
+    @Published private(set) var words = 0
+    @Published private(set) var characters = 0
+    private var updateTask: Task<Void, Never>?
 
-    init(scrollView: NSScrollView, textView: NSTextView) {
-        super.init(scrollView: scrollView, orientation: .verticalRuler)
-        clientView = textView
-        ruleThickness = 44
-
-        scrollView.contentView.postsBoundsChangedNotifications = true
-        let center = NotificationCenter.default
-        center.addObserver(
-            self,
-            selector: #selector(contentChanged),
-            name: NSView.boundsDidChangeNotification,
-            object: scrollView.contentView
-        )
-        center.addObserver(
-            self,
-            selector: #selector(contentChanged),
-            name: NSText.didChangeNotification,
-            object: textView
-        )
-    }
-
-    required init(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    @objc private func contentChanged() {
-        updateThickness()
-        needsDisplay = true
-    }
-
-    func updateThickness() {
-        guard let textView = clientView as? NSTextView else { return }
-        let lineCount = Self.lineCount(in: textView.string)
-        let digits = max(3, String(lineCount).count)
-        let sample = String(repeating: "8", count: digits) as NSString
-        let width = ceil(sample.size(withAttributes: [.font: numberFont]).width) + 20
-        if abs(ruleThickness - width) > 0.5 {
-            ruleThickness = width
-        }
-    }
-
-    private static func lineCount(in text: String) -> Int {
-        text.utf8.reduce(1) { $1 == 0x0A ? $0 + 1 : $0 }
-    }
-
-    override func drawHashMarksAndLabels(in rect: NSRect) {
-        gutterColor.setFill()
-        bounds.fill()
-
-        guard let textView = clientView as? NSTextView,
-              let layoutManager = textView.layoutManager,
-              let container = textView.textContainer,
-              let scrollView else { return }
-
-        let text = textView.string as NSString
-        let origin = textView.textContainerOrigin
-        let visibleRect = scrollView.contentView.bounds
-        let containerVisible = visibleRect.offsetBy(dx: -origin.x, dy: -origin.y)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: numberFont,
-            .foregroundColor: numberColor
-        ]
-
-        func drawNumber(_ number: Int, lineRect: NSRect) {
-            let y = convert(NSPoint(x: 0, y: lineRect.minY + origin.y), from: textView).y
-            let label = "\(number)" as NSString
-            let size = label.size(withAttributes: attributes)
-            label.draw(
-                at: NSPoint(
-                    x: bounds.width - size.width - 8,
-                    y: y + (lineRect.height - size.height) / 2
-                ),
-                withAttributes: attributes
-            )
-        }
-
-        let glyphRange = layoutManager.glyphRange(forBoundingRect: containerVisible, in: container)
-        let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-        let start = text.lineRange(
-            for: NSRange(location: min(charRange.location, text.length), length: 0)
-        ).location
-
-        var lineNumber = Self.lineCount(in: text.substring(to: start))
-
-        var location = start
-        while location < text.length {
-            let lineRange = text.lineRange(for: NSRange(location: location, length: 0))
-            let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineRange.location)
-            let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
-            if lineRect.minY > containerVisible.maxY { return }
-            drawNumber(lineNumber, lineRect: lineRect)
-            lineNumber += 1
-            location = NSMaxRange(lineRange)
-        }
-
-        // Empty document, or a document that ends with a line break.
-        let extraRect = layoutManager.extraLineFragmentRect
-        if !extraRect.isEmpty {
-            drawNumber(lineNumber, lineRect: extraRect)
+    func update(for text: String, immediately: Bool) {
+        updateTask?.cancel()
+        updateTask = Task { [weak self] in
+            if !immediately {
+                do {
+                    try await Task.sleep(for: .milliseconds(300))
+                } catch {
+                    return
+                }
+            }
+            let counts = await Task.detached(priority: .utility) {
+                (words: text.split(whereSeparator: \.isWhitespace).count, characters: text.count)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            if self.words != counts.words { self.words = counts.words }
+            if self.characters != counts.characters { self.characters = counts.characters }
         }
     }
 }
 
-private struct HighlightedSyntaxEditor: NSViewRepresentable {
-    @Binding var text: String
-    let theme: ThemeManager.Theme
-    let themeColors: ThemeColors
-    let fontSize: CGFloat
-    let language: String
-    let lineNumberColor: NSColor
-    @Environment(\.isPaneActive) private var isPaneActive
+private struct TextStatisticsLabel: View {
+    @ObservedObject var statistics: TextStatisticsModel
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let textView = NSTextView()
-        textView.delegate = context.coordinator
-        textView.isEditable = true
-        textView.isSelectable = true
-        textView.isRichText = false
-        textView.allowsUndo = true
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.layoutManager?.allowsNonContiguousLayout = false
-        textView.autoresizingMask = [.width]
-        textView.minSize = NSSize(width: 0, height: 0)
-        textView.maxSize = NSSize(
-            width: CGFloat.greatestFiniteMagnitude,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        textView.textContainerInset = NSSize(width: 5, height: 8)
-        textView.textContainer?.widthTracksTextView = true
-
-        let scrollView = NSScrollView()
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        // Always-visible scroll bar that can be dragged, even when the system
-        // setting shows scroll bars only while scrolling.
-        scrollView.autohidesScrollers = false
-        scrollView.scrollerStyle = .legacy
-        scrollView.drawsBackground = false
-        scrollView.documentView = textView
-        scrollView.isHidden = !isPaneActive
-
-        let ruler = LineNumberRulerView(scrollView: scrollView, textView: textView)
-        scrollView.verticalRulerView = ruler
-        scrollView.hasVerticalRuler = true
-        scrollView.rulersVisible = true
-        context.coordinator.ruler = ruler
-        return scrollView
-    }
-
-    func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? NSTextView else { return }
-        if scrollView.isHidden == isPaneActive {
-            scrollView.isHidden = !isPaneActive
-        }
-        // NSScrollView switches back to overlay scrollers when the system
-        // preference changes; keep the legacy (always visible) style.
-        if scrollView.scrollerStyle != .legacy {
-            scrollView.scrollerStyle = .legacy
-        }
-        // Draw the scroll bar for the app theme, not the system appearance;
-        // otherwise a light knob is invisible on the light theme in Dark Mode.
-        let appearanceName: NSAppearance.Name = theme == .light ? .aqua : .darkAqua
-        if scrollView.appearance?.name != appearanceName {
-            scrollView.appearance = NSAppearance(named: appearanceName)
-        }
-        let coordinator = context.coordinator
-        coordinator.text = $text
-        coordinator.highlighter.update(text: text, theme: theme, language: language)
-
-        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        let textColor = NSColor(themeColors.editorText)
-        textView.font = font
-        textView.textColor = textColor
-        textView.insertionPointColor = textColor
-        textView.backgroundColor = NSColor(themeColors.editorBackground)
-        textView.selectedTextAttributes = [
-            .backgroundColor: NSColor(themeColors.selection),
-            .foregroundColor: textColor
-        ]
-        textView.typingAttributes = [
-            .font: font,
-            .foregroundColor: textColor
-        ]
-
-        if let ruler = coordinator.ruler {
-            ruler.numberFont = font
-            ruler.numberColor = lineNumberColor
-            ruler.gutterColor = textView.backgroundColor
-        }
-        // Runs on every exit path below, including the early returns.
-        defer {
-            coordinator.ruler?.updateThickness()
-            coordinator.ruler?.needsDisplay = true
-        }
-
-        let formattedText = NSMutableAttributedString(
-            attributedString: coordinator.highlighter.highlightedText
-        )
-        if formattedText.length > 0 {
-            formattedText.addAttribute(
-                .font,
-                value: font,
-                range: NSRange(location: 0, length: formattedText.length)
-            )
-        }
-
-        guard !textView.attributedString().isEqual(to: formattedText) else { return }
-
-        guard textView.string != formattedText.string else {
-            guard let textStorage = textView.textStorage, formattedText.length > 0 else { return }
-
-            textStorage.beginEditing()
-            formattedText.enumerateAttributes(
-                in: NSRange(location: 0, length: formattedText.length)
-            ) { attributes, range, _ in
-                var location = range.location
-                let rangeEnd = NSMaxRange(range)
-
-                while location < rangeEnd {
-                    var currentRange = NSRange()
-                    let currentAttributes = textStorage.attributes(
-                        at: location,
-                        effectiveRange: &currentRange
-                    )
-                    let updateEnd = min(rangeEnd, NSMaxRange(currentRange))
-                    var changedAttributes: [NSAttributedString.Key: Any] = [:]
-
-                    for key in [NSAttributedString.Key.font, .foregroundColor] {
-                        let currentValue = currentAttributes[key] as? NSObject
-                        let formattedValue = attributes[key] as? NSObject
-                        guard currentValue?.isEqual(formattedValue) != true else { continue }
-                        if let formattedValue = attributes[key] {
-                            changedAttributes[key] = formattedValue
-                        }
-                    }
-
-                    if !changedAttributes.isEmpty {
-                        textStorage.addAttributes(
-                            changedAttributes,
-                            range: NSRange(location: location, length: updateEnd - location)
-                        )
-                    }
-                    location = updateEnd
-                }
-            }
-            textStorage.endEditing()
-            return
-        }
-
-        let selection = textView.selectedRange()
-        let location = min(selection.location, formattedText.length)
-        let length = min(selection.length, formattedText.length - location)
-        coordinator.isApplyingChanges = true
-        textView.textStorage?.setAttributedString(formattedText)
-        textView.setSelectedRange(NSRange(location: location, length: length))
-        coordinator.isApplyingChanges = false
-    }
-
-    final class Coordinator: NSObject, NSTextViewDelegate {
-        var text: Binding<String>
-        let highlighter = SyntaxHighlighter()
-        var isApplyingChanges = false
-        var ruler: LineNumberRulerView?
-
-        init(text: Binding<String>) {
-            self.text = text
-        }
-
-        func textDidChange(_ notification: Notification) {
-            guard !isApplyingChanges,
-                  let textView = notification.object as? NSTextView else {
-                return
-            }
-            text.wrappedValue = textView.string
-        }
+    var body: some View {
+        Text("Words: \(statistics.words)  |  Characters: \(statistics.characters)")
     }
 }
 
@@ -648,29 +451,31 @@ struct EditorView: View {
     @EnvironmentObject var tabManager: TabManager
     @EnvironmentObject var findState: FindState
     @EnvironmentObject var zoomState: ZoomState
+    @StateObject private var statistics = TextStatisticsModel()
     @State private var pendingReopen: ReopenEncodingRequest?
+    @State private var lineNumberText = ""
 
     private var currentContent: String {
         tabManager.getCurrentTab()?.content ?? ""
     }
 
     private var currentLanguage: String? {
-        SyntaxHighlighter.detectLanguage(from: tabManager.getCurrentTab()?.fileURL)
+        let tab = tabManager.getCurrentTab()
+        if let language = SyntaxHighlighter.detectLanguage(from: tab?.fileURL) {
+            return language
+        }
+        // Show bold in untitled and .txt tabs once it has been used there.
+        return tab?.usesFormatting == true && tab?.supportsBold == true ? "markdown" : nil
     }
 
-    private var textBinding: Binding<String> {
-        Binding(
-            get: { currentContent },
-            set: { tabManager.updateCurrentTabContent($0) }
-        )
+    private struct ContentVersion: Equatable {
+        let tabID: UUID?
+        let revision: Int?
     }
 
-    private var wordCount: Int {
-        currentContent.split(whereSeparator: \.isWhitespace).count
-    }
-
-    private var characterCount: Int {
-        currentContent.count
+    private var contentVersion: ContentVersion {
+        let tab = tabManager.getCurrentTab()
+        return ContentVersion(tabID: tab?.id, revision: tab?.revision)
     }
 
     private var currentEncoding: TextFileEncoding {
@@ -679,19 +484,27 @@ struct EditorView: View {
 
     @ViewBuilder
     private var textEditor: some View {
-        let editor = HighlightedSyntaxEditor(
-            text: textBinding,
-            theme: themeManager.currentTheme,
-            themeColors: themeManager.colors,
-            fontSize: zoomState.fontSize,
-            language: currentLanguage ?? "",
-            lineNumberColor: NSColor(themeManager.colors.lineNumbers)
-        )
+        if let tab = tabManager.getCurrentTab() {
+            SyntaxTextEditor(
+                tabID: tab.id,
+                openTabIDs: Set(tabManager.tabs.map(\.id)),
+                text: tab.content,
+                theme: themeManager.currentTheme,
+                themeColors: themeManager.colors,
+                fontSize: zoomState.fontSize,
+                language: currentLanguage,
+                supportsBold: tab.supportsBold,
+                onTextChange: { tabManager.updateContent(ofTab: $0, to: $1) },
+                onBoldAdded: { tabManager.formattingApplied() }
+            )
+        }
+    }
 
-        if #available(macOS 26.0, *) {
-            editor.findNavigator(isPresented: $findState.isPresented)
-        } else {
-            editor
+    private func goToLine() {
+        guard let number = Int(lineNumberText.trimmingCharacters(in: .whitespaces)) else { return }
+        // After the alert has closed, so it does not take the focus back.
+        DispatchQueue.main.async {
+            SyntaxTextView.current?.goToLine(number)
         }
     }
 
@@ -749,7 +562,7 @@ struct EditorView: View {
                 .fixedSize()
                 .help("Reopen or save with a text encoding")
 
-                Text("Words: \(wordCount)  |  Characters: \(characterCount)")
+                TextStatisticsLabel(statistics: statistics)
                     .font(.system(size: 11))
                     .foregroundColor(themeManager.colors.tabText)
             }
@@ -758,6 +571,23 @@ struct EditorView: View {
             .background(themeManager.colors.tabBackground)
         }
         .background(themeManager.colors.editorBackground)
+        .onChange(of: contentVersion, initial: true) { oldVersion, newVersion in
+            statistics.update(
+                for: currentContent,
+                immediately: oldVersion.tabID != newVersion.tabID || oldVersion == newVersion
+            )
+        }
+        .onChange(of: findState.isGoToLinePresented) { _, isPresented in
+            if isPresented {
+                lineNumberText = ""
+            }
+        }
+        .alert("Go to Line", isPresented: $findState.isGoToLinePresented) {
+            TextField("Line number", text: $lineNumberText)
+            Button("Go", action: goToLine)
+                .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        }
         .confirmationDialog(
             "Reopen with another encoding?",
             isPresented: Binding(

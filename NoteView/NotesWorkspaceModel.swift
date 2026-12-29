@@ -9,6 +9,7 @@
 import SwiftUI
 import Combine
 import AppKit
+import UniformTypeIdentifiers
 
 // Note hierarchy, heading, and organization data.
 struct NoteTreeItem: Identifiable {
@@ -105,6 +106,8 @@ final class NotesWorkspaceModel: ObservableObject {
     let document = NoteDocument()
     let contentIndex = NoteContentIndex()
     let noteURLChanges = PassthroughSubject<NoteURLChange, Never>()
+    /// ⌘W in Notes; the open note tabs belong to NoteView.
+    let closeNoteTabRequests = PassthroughSubject<Void, Never>()
 
     /// Text of the selected note, including edits the preview has not yet
     /// converted back to Markdown. Setting it replaces the document text.
@@ -123,6 +126,7 @@ final class NotesWorkspaceModel: ObservableObject {
         didSet { updateUnsavedChanges() }
     }
     private var hasSecurityScopedAccess = false
+    private var externalFileAccess: [String: URL] = [:]
     private let noteSaveQueue = DispatchQueue(label: "com.lightnoteplus.notes.save", qos: .utility)
     private var pendingSaveTask: Task<Void, Never>?
     private var terminationObserver: NSObjectProtocol?
@@ -744,6 +748,41 @@ final class NotesWorkspaceModel: ObservableObject {
             errorMessage = "Unable to open the note: \(error.localizedDescription)"
             return false
         }
+    }
+
+    /// ⌘O in Notes.
+    func openNoteWithPanel() async {
+        let panel = NSOpenPanel()
+        panel.title = "Open Note"
+        panel.allowedContentTypes = [.markdownText, .plainText]
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = rootURL
+        guard await panel.begin() == .OK, let url = panel.url else { return }
+        guard NoteFileType.isSupported(url) else {
+            errorMessage = "Notes can open .md, .markdown, and .txt files. Use the text editor for \(url.lastPathComponent)."
+            return
+        }
+        _ = openFile(at: url)
+    }
+
+    /// Opens a file chosen by the user or handed over from the text editor. Files outside the Notes
+    /// folder open in a note tab but are not listed in the sidebar.
+    func openFile(at url: URL) -> Bool {
+        guard saveCurrentNote() else { return false }
+        // The text editor gives up its access when its tab closes. Keep access
+        // here until the app quits, because the note tab can be reselected any time.
+        let key = noteKey(for: url)
+        if externalFileAccess[key] == nil, url.startAccessingSecurityScopedResource() {
+            externalFileAccess[key] = url
+        }
+        do {
+            try refreshNotes()
+        } catch {
+            errorMessage = "Unable to refresh notes: \(error.localizedDescription)"
+        }
+        // Use the sidebar's own URL so the note is shown as selected there.
+        let noteURL = allNoteURLs(in: notes).first { noteKey(for: $0) == key } ?? url
+        return selectNote(noteURL)
     }
 
     func clearSelection() {

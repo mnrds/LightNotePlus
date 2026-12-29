@@ -14,6 +14,11 @@ enum AppOpeningView: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Default for "showsNotesView" until the user has switched views.
+    static var startsInNotes: Bool {
+        UserDefaults.standard.string(forKey: "defaultOpeningView") == notes.rawValue
+    }
+
     var title: String {
         switch self {
         case .textEditor: "Text Editor"

@@ -10,7 +10,7 @@ and functionality may change.
 
 ## Download
 
-**Latest release:** 1.2
+**Latest release:** 1.3
 [Download LightNote+ for macOS](https://mnrds.org/light-note-plus/).
 
 >If macOS does not allow you to open the app, go to **System Settings → Privacy
@@ -19,6 +19,41 @@ and functionality may change.
 ## Features
 
 ### Changelog
+
+#### v1.3
+
+>**Text Editor**
+>
+>- Bold text with `⌘B` in `.md`, `.txt`, and untitled files. The first time you
+>  use it in a file or tab, the app offers to save it as `.md` and continue in
+>  Notes.
+>- Tabs, including unsaved text, are restored automatically at launch. This
+>  replaces the Session Restore button.
+>- Asks whether to replace or reload a file that another app has changed,
+>  instead of overwriting it.
+>- Shows an alert when a file cannot be opened, saved, or autosaved.
+>- Each tab keeps its own undo history, cursor, and scroll position.
+>- Find and replace (`⌥⌘F`), find next and previous (`⌘G`, `⌘⇧G`), and go to
+>  line (`⌘L`).
+>- Shortcuts for new tab (`⌘T`), closing a tab (`⌘W`), and switching tabs
+>  (`⌃⇥`, `⌃⇧⇥`). Close the window with `⌘⇧W`.
+>- Outdent selected lines; new lines keep the current indentation.
+>- Open several files at once, from the Open Recent menu, or from Finder with
+>  Open With.
+>- Smoother typing in large files: highlighting and word count run in the
+>  background.
+>- Smart quotes, smart dashes, and autocorrection are off, so they no longer
+>  change source code.
+>- Fixed the editor sometimes showing the previous tab's text after opening a
+>  new tab.
+>- Fixed a vertical line drawn over the toolbar and tab bar.
+>
+>**Notes**
+>
+>- `⌘S`, `⌘O`, and `⌘W` now act on the open note instead of the hidden text
+>  editor.
+>- Open notes from outside the Notes folder with `⌘O`. They open in a tab but are
+>  not listed in the sidebar.
 
 #### v1.2
 
@@ -63,16 +98,23 @@ and functionality may change.
 
 ### Text editor
 
-- Edit multiple files in tabs; open files from the File menu or by dragging them
-  into the app
+- Edit multiple files in tabs; open one or more files from the File menu, Open
+  Recent, Finder (Open With), or by dragging them into the app
 - Save and Save As, with a prompt before closing tabs that have unsaved changes
 - Automatically save changes to files after 30 seconds without further edits
-- Restore tabs and the selected tab from the previous session
+- Ask before overwriting a file that another app has changed, and show an alert
+  when a file cannot be opened or saved
+- Restore tabs, including unsaved text, automatically at launch
+- Separate undo history, cursor, and scroll position for each tab
 - Read and write UTF-8, UTF-16, UTF-16 LE, and UTF-16 BE files
 - Syntax highlighting for Swift, Python, JavaScript/TypeScript, PHP, HTML, CSS,
-  JSON, XML, and Markdown
+  JSON, and XML
+- Bold text with `⌘B` in `.md`, `.txt`, and untitled files. Bold is stored as
+  Markdown (`**text**`); the first time it is used in a file or tab, the app
+  offers to save it as `.md` and continue in Notes
 - Show line numbers, word count, and character count
-- Find text, indent selected lines, and zoom the editor text
+- Find and replace, go to a line, indent and outdent selected lines, and zoom
+  the editor text; new lines keep the current indentation
 
 ### Markdown notes
 
@@ -114,18 +156,26 @@ and functionality may change.
 | Open | `⌘O` |
 | Save | `⌘S` |
 | Save As | `⌘⇧S` |
+| New Tab (text editor) | `⌘T` |
+| Close Tab | `⌘W` |
+| Close Window | `⌘⇧W` |
+| Next / Previous Tab (text editor) | `⌃⇥` / `⌃⇧⇥` |
 | Find | `⌘F` |
-| Indent Selection | `⌘]` |
+| Find and Replace (text editor) | `⌥⌘F` |
+| Find Next / Previous (text editor) | `⌘G` / `⌘⇧G` |
+| Go to Line (text editor) | `⌘L` |
+| Indent / Outdent Selection | `⌘]` / `⌘[` |
 | Zoom In | `⌘+` |
 | Zoom Out | `⌘-` |
 | Actual Size | `⌘0` |
-| Bold in Notes | `⌘B` |
+| Bold (Notes and text editor) | `⌘B` |
 | Italic in Notes | `⌘I` |
 | Toggle checklist item in Notes | `⌘↩` |
 | Open selected note for typing (sidebar) | `↩` |
 | Move selected note to Trash (sidebar) | `⌫` |
 
-Zoom shortcuts use the keys that produce `+` and `-` on the active keyboard
+macOS adapts the indent shortcuts to the active keyboard layout; the Edit menu
+shows the actual keys. Zoom shortcuts use the keys that produce `+` and `-` on the active keyboard
 layout.
 
 ## Requirements and building

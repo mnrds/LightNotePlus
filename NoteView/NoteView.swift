@@ -78,6 +78,11 @@ struct NoteView: View {
         .onDisappear {
             model.saveCurrentNote()
         }
+        .onReceive(model.closeNoteTabRequests) {
+            if let selectedNoteURL = model.selectedNoteURL {
+                closeNoteTab(selectedNoteURL)
+            }
+        }
         .onReceive(model.noteURLChanges) { change in
             switch change {
             case .renamed(let oldURL, let newURL):

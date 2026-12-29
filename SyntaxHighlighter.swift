@@ -8,29 +8,50 @@
 import SwiftUI
 import Combine
 
-final class SyntaxHighlighter: ObservableObject {
-    @Published var highlightedText: NSAttributedString = NSAttributedString(string: "")
+// Nonisolated so large files can be highlighted on a background thread.
+nonisolated struct SyntaxHighlighter {
+    typealias Palette = (text: NSColor, keyword: NSColor, string: NSColor, comment: NSColor, number: NSColor)
 
-    private var currentText: String = ""
-    private var currentTheme: ThemeManager.Theme = .light
+    struct Style: @unchecked Sendable {
+        let palette: Palette
+        let font: NSFont
+        let boldFont: NSFont
 
-    func update(text: String, theme: ThemeManager.Theme, language: String? = nil) {
-        currentText = text
-        currentTheme = theme
-        highlightedText = highlight(text: text, theme: theme, language: language)
+        @MainActor
+        init(theme: ThemeManager.Theme, fontSize: CGFloat) {
+            let colors = ThemeManager.colors(for: theme)
+            palette = (
+                text: NSColor(colors.editorText),
+                keyword: NSColor(colors.syntaxKeyword),
+                string: NSColor(colors.syntaxString),
+                comment: NSColor(colors.syntaxComment),
+                number: NSColor(colors.syntaxNumber)
+            )
+            font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            boldFont = .monospacedSystemFont(ofSize: fontSize, weight: .bold)
+        }
+
+        var baseAttributes: [NSAttributedString.Key: Any] {
+            [.font: font, .foregroundColor: palette.text]
+        }
     }
 
-    private func highlight(
-        text: String,
-        theme: ThemeManager.Theme,
-        language: String?
-    ) -> NSAttributedString {
-        let result = NSMutableAttributedString(string: text)
-        let colors = getColors(for: theme)
-        let fullRange = NSRange(location: 0, length: (text as NSString).length)
-        result.addAttribute(.foregroundColor, value: colors.text, range: fullRange)
+    /// The attributed string is never mutated after it is returned.
+    struct Result: @unchecked Sendable {
+        let attributedText: NSAttributedString
+    }
 
-        if language == "html" || language == "xml" {
+    static func highlight(text: String, language: String?, style: Style) -> Result {
+        Result(attributedText: SyntaxHighlighter().highlight(text: text, language: language, style: style))
+    }
+
+    private func highlight(text: String, language: String?, style: Style) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text, attributes: style.baseAttributes)
+        let colors = style.palette
+
+        if language == "markdown" {
+            highlightMarkdownBold(in: text, result: result, colors: colors, boldFont: style.boldFont)
+        } else if language == "html" || language == "xml" {
             highlightHTML(in: text as NSString, result: result, colors: colors)
         } else if language == "json" {
             highlightJSON(in: text as NSString, result: result, colors: colors)
@@ -49,6 +70,26 @@ final class SyntaxHighlighter: ObservableObject {
         }
 
         return result
+    }
+
+    // Bold is the only Markdown formatting shown in the text editor.
+    private func highlightMarkdownBold(
+        in text: String,
+        result: NSMutableAttributedString,
+        colors: Palette,
+        boldFont: NSFont
+    ) {
+        for match in MarkdownBold.matches(in: text) {
+            result.addAttribute(.font, value: boldFont, range: match.range)
+            let markerLength = match.contentRange.location - match.range.location
+            for location in [match.range.location, NSMaxRange(match.contentRange)] {
+                result.addAttribute(
+                    .foregroundColor,
+                    value: colors.comment,
+                    range: NSRange(location: location, length: markerLength)
+                )
+            }
+        }
     }
 
     private func highlightCode(
@@ -806,17 +847,6 @@ final class SyntaxHighlighter: ObservableObject {
             || (48...57).contains(character)
             || character == 45
             || character == 46
-    }
-
-    private func getColors(for theme: ThemeManager.Theme) -> (text: NSColor, keyword: NSColor, string: NSColor, comment: NSColor, number: NSColor) {
-        let colors = ThemeManager.colors(for: theme)
-        return (
-            text: NSColor(colors.editorText),
-            keyword: NSColor(colors.syntaxKeyword),
-            string: NSColor(colors.syntaxString),
-            comment: NSColor(colors.syntaxComment),
-            number: NSColor(colors.syntaxNumber)
-        )
     }
 
     static func detectLanguage(from fileURL: URL?) -> String? {
